@@ -68,7 +68,12 @@ export function historyFileFor(userId: string): string {
  * History is a log of lines, each naming the scraper it belongs to, so a rename that ignores it leaves
  * the story behind under a name nothing points at any more. The file is rewritten once, in place.
  */
-export async function renameInHistory(file: string, from: string, to: string): Promise<number> {
+export function renameInHistory(file: string, from: string, to: string): Promise<number> {
+  // Read and rewrite in one turn, so a run finishing meanwhile does not lose its line.
+  return inTurn(file, () => renameNow(file, from, to));
+}
+
+async function renameNow(file: string, from: string, to: string): Promise<number> {
   let lines: string[];
   try {
     lines = (await readFile(file, 'utf8')).split('\n').filter(Boolean);
@@ -85,7 +90,7 @@ export async function renameInHistory(file: string, from: string, to: string): P
   });
 
   if (moved > 0) {
-    const temporary = `${file}.writing`;
+    const temporary = `${file}.${process.pid}.${Date.now()}.writing`;
     await writeFile(temporary, `${next.join('\n')}\n`, 'utf8');
     await rename(temporary, file);
   }
@@ -94,8 +99,36 @@ export async function renameInHistory(file: string, from: string, to: string): P
 
 export async function remember(file: string, run: Run): Promise<void> {
   await mkdir(dirname(file), { recursive: true });
-  await appendFile(file, `${JSON.stringify(run)}\n`, 'utf8');
-  await trim(file);
+  await inTurn(file, () => appendFile(file, `${JSON.stringify(run)}\n`, 'utf8'));
+  // Keeping the logbook short is housekeeping: a run that scraped its rows must not be lost because
+  // the tidying after it stumbled. It used to throw here, and the rows of that run were not kept.
+  await inTurn(file, () => trimIfDue(file)).catch(() => undefined);
+}
+
+/**
+ * Writes to one file go one at a time.
+ *
+ * Several hands run at once and every run ends in remember(). With the file past its cap (it always
+ * is: the cap is per robot) each of them rewrote the whole file through the same temporary name; when
+ * two met, the second rename found nothing to rename and the run failed — one in eight Telegram runs
+ * on 4.12, and every failed run is ten minutes in which a busy group's messages scroll past the last
+ * hundred. A line appended while another hand was rewriting was lost as well. So: appends and
+ * rewrites queue per file, and the rewrite happens at most every few minutes.
+ */
+const turns = new Map<string, Promise<unknown>>();
+
+function inTurn<T>(file: string, job: () => Promise<T>): Promise<T> {
+  const mine = (turns.get(file) ?? Promise.resolve()).catch(() => undefined).then(job);
+  turns.set(file, mine.catch(() => undefined));
+  return mine;
+}
+
+const TRIM_EVERY_MS = Number(process.env['RATATOSK_HISTORY_TRIM_EVERY_MS'] ?? 5 * 60 * 1000);
+const trimmedAt = new Map<string, number>();
+
+async function trimIfDue(file: string): Promise<void> {
+  if (Date.now() - (trimmedAt.get(file) ?? 0) < TRIM_EVERY_MS) return;
+  if (await trim(file)) trimmedAt.set(file, Date.now());
 }
 
 /**
@@ -218,9 +251,9 @@ function parse(line: string): Run | undefined {
  * Keep the file from growing forever. Rewriting the tail is cheap at this size and needs no rotation
  * scheme, no cron and nothing to configure.
  */
-async function trim(file: string): Promise<void> {
+async function trim(file: string): Promise<boolean> {
   const lines = (await readFile(file, 'utf8').catch(() => '')).split('\n').filter(Boolean);
-  if (lines.length <= KEEP * 1.5) return;
+  if (lines.length <= KEEP * 1.5) return false;
 
   // Each robot keeps its own last runs, so a busy one cannot push a quiet one out of the file.
   const perRobot = new Map<string, number>();
@@ -235,8 +268,10 @@ async function trim(file: string): Promise<void> {
   }
 
   const next = lines.filter((_, index) => keep.has(index));
-  if (next.length === lines.length) return;
-  const temporary = `${file}.trimming`;
+  if (next.length === lines.length) return false;
+  // A name of its own: the web service writes this file too, and two writers must not share a name.
+  const temporary = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.trimming`;
   await writeFile(temporary, `${next.join('\n')}\n`, 'utf8');
   await rename(temporary, file);
+  return true;
 }

@@ -211,3 +211,20 @@ test('о последней отдаче можно сказать снаруж�
   assert.equal(withMemory.status, 'ok', 'а вчерашняя отдача делает её обычной тишиной');
   assert.equal(withMemory.quiet, true);
 });
+
+/**
+ * Несколько рук пишут в журнал разом. Раньше каждая после строки переписывала весь файл через одно и
+ * то же временное имя, и когда две встречались, вторая падала на rename — а с ней и весь прогон: его
+ * строки не сохранялись (4.12: каждый восьмой прогон телеграм-роботов).
+ */
+test("журнал, который пишут разом, не роняет запись", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "ratatosk-race-")), "history.jsonl");
+  const line = (robot, n) => ({ at: new Date(Date.now() - n * 1000).toISOString(), robot, kind: "run", status: "ok", rows: 1, pages: 1, ms: 5 });
+  // Файл уже за потолком: любая запись захочет его подрезать.
+  await writeFile(file, Array.from({ length: 3200 }, (_, n) => JSON.stringify(line("болтливый", 9000 + n))).join("\n") + "\n");
+  const robots = Array.from({ length: 30 }, (_, n) => `tg-${n}`);
+  await Promise.all(robots.map((robot, n) => remember(file, line(robot, n))));
+  for (const robot of robots) {
+    assert.equal((await recent(file, { robot })).length, 1, `${robot} записан`);
+  }
+});
