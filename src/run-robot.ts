@@ -250,11 +250,14 @@ async function remember(
   const sighting = meet(rows, memory.seen, rule, new Date(), identify, memory.goneSince);
   await memory.save(sighting.memory);
 
+  const before =
+    sighting.repeated.length + sighting.changed.length + sighting.returned.length + sighting.renewed.length;
   const note =
-    sighting.repeated.length + sighting.changed.length + sighting.returned.length > 0
-      ? `${sighting.repeated.length + sighting.changed.length + sighting.returned.length} of ${rows.length} had been seen before` +
+    before > 0
+      ? `${before} of ${rows.length} had been seen before` +
         (sighting.changed.length ? `, ${sighting.changed.length} of them changed since` : '') +
         (sighting.returned.length ? `, ${sighting.returned.length} back after a pass that missed them` : '') +
+        (sighting.renewed.length ? `, ${sighting.renewed.length} handed over again on the clock` : '') +
         (sighting.forgotten ? `; ${sighting.forgotten} old ones forgotten` : '')
       : undefined;
 
@@ -276,10 +279,13 @@ async function remember(
    * questions — and asked only about rows that would otherwise go out, so a group's store grows with
    * what was handed over and not with everything anybody ever saw.
    *
-   * A row that changed, or came back, was claimed when it first went out, so the group would refuse
-   * it now; but it is news to whoever reads us, and it passes.
+   * A row that changed, came back, or whose turn on the `again` clock came round was claimed when it
+   * first went out, so the group would refuse it now; but it is news to whoever reads us, and it
+   * passes. Leaving the clock out of this list is the same bug as not having the clock at all: the
+   * group holds a key for ever, so every re-handover after the first was swallowed here in silence
+   * while each robot's own memory recorded it as handed over.
    */
-  const again = [...sighting.changed, ...sighting.returned];
+  const again = [...sighting.changed, ...sighting.returned, ...sighting.renewed];
   const passing = new Set(again);
   const keyed = sighting.fresh
     .filter((row) => !passing.has(row))

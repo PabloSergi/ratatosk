@@ -262,6 +262,8 @@ export interface Sighting {
   changed: Row[];
   /** …and the ones that were known and had been missing: see `goneSince` on `meet`. */
   returned: Row[];
+  /** …and the ones that never went away, whose turn to be handed over again came round: see `again`. */
+  renewed: Row[];
   /** Rows that were, with how long ago each was first met. */
   repeated: Array<{ row: Row; firstSeen: string; times: number }>;
   memory: Record<string, Seen>;
@@ -296,6 +298,7 @@ export function meet(
   const fresh: Row[] = [];
   const changed: Row[] = [];
   const returned: Row[] = [];
+  const renewed: Row[] = [];
   const repeated: Array<{ row: Row; firstSeen: string; times: number }> = [];
   const next: Record<string, Seen> = { ...memory };
 
@@ -326,6 +329,7 @@ export function meet(
       };
       if (different) changed.push(row);
       else if (back) returned.push(row);
+      else if (dueAgain) renewed.push(row);
       if (news) fresh.push(row);
       else repeated.push({ row, firstSeen: known.firstSeen, times: known.times + 1 });
       continue;
@@ -346,5 +350,5 @@ export function meet(
     }
   }
 
-  return { fresh, changed, returned, repeated, memory: next, forgotten };
+  return { fresh, changed, returned, renewed, repeated, memory: next, forgotten };
 }
