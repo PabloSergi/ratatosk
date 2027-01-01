@@ -2,9 +2,13 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { expect, test } from '@playwright/test';
 
+import { chromium } from 'patchright';
+
+import { BrowserPool } from '../src/browsers.js';
 import { openBrowser } from '../src/drivers/patchright.js';
 
 /**
@@ -83,4 +87,102 @@ test('a run borrows the browser and gives it back still running', async () => {
     host.kill();
     rmSync(profile, { recursive: true, force: true });
   }
+});
+
+type Listed = { profileDir: string; since: string; pages: number; port: number };
+
+/** A host of its own for one test, and everything put away afterwards whatever happened. */
+async function withHost(port: number, work: (profile: string, listed: () => Promise<Listed>) => Promise<void>): Promise<void> {
+  const profile = mkdtempSync(join(tmpdir(), 'ratatosk-host-'));
+  const where = `http://127.0.0.1:${port}`;
+  const host = spawn(process.execPath, [resolve('dist/browser-host.js')], {
+    env: { ...process.env, RATATOSK_BROWSER_HOST_PORT: String(port), HOST: '127.0.0.1' },
+    stdio: 'ignore',
+  });
+  const listed = async (): Promise<Listed> =>
+    ((await (await fetch(`${where}/browsers`)).json()) as { browsers: Listed[] }).browsers[0]!;
+  try {
+    await expect.poll(() => fetch(`${where}/browsers`).then(() => true, () => false)).toBe(true);
+    process.env['RATATOSK_BROWSER_HOST'] = where;
+    await work(profile, listed);
+  } finally {
+    delete process.env['RATATOSK_BROWSER_HOST'];
+    const gone = new Promise((exited) => host.once('exit', exited));
+    host.kill();
+    await gone;
+    rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
+test('a page closed from outside between two runs does not break the hand', async () => {
+  await withHost(5715, async (profile, listed) => {
+    const pool = new BrowserPool({ max: 1, profileDir: () => profile, open: (profileDir) => openBrowser({ profileDir }) });
+    // The way a run ends when its page will not open: with a verdict, not with an exception.
+    const run = (title: string): Promise<string> =>
+      pool.use('hand', async ({ page }) => {
+        try {
+          await page.goto(`data:text/html,<title>${title}</title>`);
+          return await page.evaluate<string>('() => document.title');
+        } catch (error) {
+          return `broken: ${(error as Error).message.split('\n')[0]}`;
+        }
+      });
+
+    expect(await run('one')).toBe('one');
+
+    const outsider = await chromium.connectOverCDP(`http://127.0.0.1:${(await listed()).port}`);
+    const victim = outsider.contexts()[0]!.pages().find((page) => page.url().includes('one'))!;
+    await victim.close();
+    await outsider.close();
+
+    expect(await run('two')).toBe('two');
+    await pool.closeAll();
+  });
+});
+
+test('pages being driven survive any number of newcomers', async () => {
+  await withHost(5716, async (profile, listed) => {
+    const sessions = [];
+    for (let n = 0; n < 7; n += 1) {
+      const session = await openBrowser({ profileDir: profile });
+      await session.page.goto(`data:text/html,<title>${n}</title>`);
+      sessions.push(session);
+    }
+    for (const [n, session] of sessions.entries()) {
+      expect(await session.page.evaluate<string>('() => document.title')).toBe(String(n));
+    }
+    const { since } = await listed();
+    for (const session of sessions) await session.close();
+    // And the browser is still there once they have all gone.
+    expect((await listed()).since).toBe(since);
+    expect((await listed()).pages).toBe(1);
+  });
+});
+
+test('a page whose driver was killed is closed without waiting for anyone', async () => {
+  await withHost(5717, async (profile, listed) => {
+    const driver = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `const { openBrowser } = await import(${JSON.stringify(pathToFileURL(resolve('dist/drivers/patchright.js')).href)});
+         await openBrowser({ profileDir: ${JSON.stringify(profile)} });
+         console.log('open');
+         setInterval(() => {}, 1000);`,
+      ],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
+    );
+    try {
+      await new Promise((opened, failed) => {
+        driver.stdout.once('data', opened);
+        driver.once('exit', (code) => failed(new Error(`the driver ended with ${code} before opening a page`)));
+      });
+      expect((await listed()).pages).toBe(2);
+      driver.kill('SIGKILL');
+      await expect.poll(async () => (await listed()).pages).toBe(1);
+    } finally {
+      driver.kill('SIGKILL');
+    }
+  });
 });
