@@ -3,12 +3,13 @@ import { test } from 'vitest';
 import { BrowserPool } from '../src/browsers.ts';
 
 /** A stand-in for a browser: it records that it was opened and closed, and says whether it is still there. */
-function fakePool({ max = 2 } = {}) {
+function fakePool({ max = 2, answerWithinMs } = {}) {
   const opened = [];
   const closed = [];
   const live = [];
   const pool = new BrowserPool({
     max,
+    answerWithinMs,
     profileDir: (key) => `profiles/${key}`,
     open: async (profileDir) => {
       opened.push(profileDir);
@@ -16,12 +17,19 @@ function fakePool({ max = 2 } = {}) {
         gone: false,
         page: {
           id: profileDir,
-          async currentUrl() {
+          // As the real one does: the address is remembered on this side of the wire, so a page that
+          // is long gone still gives it. Only something that reaches the page can tell.
+          async currentUrl() { return 'about:blank'; },
+          async evaluate() {
+            if (session.wedged) return new Promise(() => {});
             if (session.gone) throw new Error('Target page, context or browser has been closed');
-            return 'about:blank';
+            return 1;
           },
         },
-        close: async () => { closed.push(profileDir); },
+        close: async () => {
+          closed.push(profileDir);
+          if (session.wedged) await new Promise(() => {});
+        },
       };
       live.push(session);
       return session;
@@ -95,5 +103,29 @@ test('a browser that went away behind our back is replaced, not handed out', asy
   assert.equal(used, 'profiles/a');
   assert.equal(opened.length, 2, 'a fresh one was started');
   assert.deepEqual(closed, ['profiles/a'], 'and the dead one was let go');
+  await pool.closeAll();
+});
+
+test('a page closed between two runs costs neither of them, even when the run does not throw', async () => {
+  const { pool, opened, live } = fakePool();
+  // What runScenario does with a page that will not open: it reports, it does not throw. So the pool
+  // never hears about it, and the only thing standing between one closed page and a hand that fails
+  // every run until the restart is the question asked before the next one.
+  const run = () => pool.use('a', async (session) => session.page.evaluate('() => 1').then(() => 'ok', () => 'broken'));
+
+  assert.equal(await run(), 'ok');
+  live[0].gone = true;
+  assert.equal(await run(), 'ok');
+  assert.equal(await run(), 'ok');
+  assert.equal(opened.length, 2, 'replaced once, and the replacement kept');
+  await pool.closeAll();
+});
+
+test('a page that stopped answering is replaced, and not waited for while it closes', async () => {
+  const { pool, opened, live } = fakePool({ answerWithinMs: 30 });
+  await pool.use('a', async () => 1);
+  live[0].wedged = true;
+  assert.equal(await pool.use('a', async () => 'ran'), 'ran');
+  assert.equal(opened.length, 2);
   await pool.closeAll();
 });

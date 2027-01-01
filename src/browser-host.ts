@@ -4,8 +4,11 @@ import { createServer as createRelay, connect, type Server as TcpServer } from '
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { chromium, type BrowserContext } from 'patchright';
+import { chromium, type BrowserContext, type Page } from 'patchright';
 
+import { withDeadline } from './deadline.js';
+import { targetIdOf } from './drivers/patchright.js';
+import { leftovers } from './leftovers.js';
 import { debug, info, warn } from './log.js';
 import { toRunningBrowserUrl } from './proxies.js';
 
@@ -33,6 +36,11 @@ interface Running {
   relay: TcpServer;
   since: number;
   proxy?: string;
+  /** The page the browser came up with, kept so that there is always one. */
+  home: Page | undefined;
+  openedAt: WeakMap<Page, number>;
+  /** Pages somebody is driving right now, by the browser's own name for them. See /claim. */
+  claimed: Set<string>;
 }
 
 const running = new Map<string, Running>();
@@ -180,8 +188,12 @@ async function browserFor(profileDir: string, proxyUrl?: string): Promise<Runnin
     port,
     relay: await relayTo(debugPort, port),
     since: Date.now(),
+    home: context.pages()[0],
+    openedAt: new WeakMap(),
+    claimed: new Set(),
     ...(proxyUrl ? { proxy: hostOf(proxyUrl) } : {}),
   };
+  context.on('page', (page) => started.openedAt.set(page, Date.now()));
   running.set(profileDir, started);
   info('browser host: a browser is up', { profileDir, port, debugPort, proxy: proxyUrl ? hostOf(proxyUrl) : 'direct' });
   return started;
@@ -197,8 +209,9 @@ async function browserFor(profileDir: string, proxyUrl?: string): Promise<Runnin
  *
  * Measured, after a day of deploys: twenty-eight pages across two browsers, none of them being
  * driven, one Chromium wedged badly enough that every run against it failed. So the count is bounded
- * here. Closing the oldest is safe because by the time there are more than this, the oldest are
- * leftovers — nothing on this side is holding that many at once.
+ * here — but only for pages nobody has claimed. Closing simply the oldest looked safe and was not: a
+ * worker's hand keeps one page for days, so two leaks were enough to make a working hand the oldest
+ * thing in the browser. Pages being driven may therefore exceed this number; leftovers may not.
  *
  * The number is what a page COSTS, not what a caller might want. A loaded page is about half a
  * gigabyte, so twelve of them is six — the whole of this container's allowance, and the browser then
@@ -206,19 +219,65 @@ async function browserFor(profileDir: string, proxyUrl?: string): Promise<Runnin
  * on its own and it is a bad neighbour: a translation service on the same machine, with its own
  * memory and its own limit, took ten minutes over a batch of twenty-four and timed out.
  *
- * This bounds the leak; it does not cure it. The cure is for a page to be closed by whoever opened it,
- * including when that side dies, and that belongs on the other end of the wire.
+ * The cure for most of the leak is the claim: a page whose driver went away is closed then and there,
+ * in `claim` below. What is left for this bound is pages nobody ever claimed — popups a site opened,
+ * and callers from before claims existed.
  */
 const PAGES_KEPT = 4;
 
-async function reapAbandonedPages(one: Running): Promise<void> {
-  const pages = one.context.pages();
-  if (pages.length <= PAGES_KEPT) return;
+/** A page's name, or nothing if it is too far gone to give one. */
+async function nameOf(one: Running, page: Page): Promise<string | undefined> {
+  return withDeadline('naming a page', 2_000, () => targetIdOf(one.context, page)).catch(() => undefined);
+}
 
-  // Creation order, so the front of the list is the oldest.
-  const stale = pages.slice(0, pages.length - PAGES_KEPT);
+async function reapAbandonedPages(one: Running): Promise<void> {
+  if (one.context.pages().length <= PAGES_KEPT) return;
+
+  // Creation order, so the front of the list is the oldest. Names first, claims after: a claim that
+  // arrives while the names are being asked for still counts.
+  const named = await Promise.all(one.context.pages().map(async (page) => ({ page, name: await nameOf(one, page) })));
+  const stale = leftovers(
+    named.map(({ page, name }) => ({
+      page,
+      claimed: name !== undefined && one.claimed.has(name),
+      home: page === one.home,
+      openedAt: one.openedAt.get(page) ?? one.since,
+    })),
+    PAGES_KEPT,
+    Date.now(),
+  );
+  if (stale.length === 0) return;
   await Promise.all(stale.map((page) => page.close().catch(() => undefined)));
   warn('browser host: closed pages nobody was driving', { left: one.context.pages().length, closed: stale.length });
+}
+
+/**
+ * Somebody is driving this page, until the connection that said so is gone.
+ *
+ * The answer is started and never finished: an open response is the claim. It ends when the caller
+ * lets go or dies, and the page — if the caller did not close it on the way out — goes with it.
+ */
+function claim(one: Running, targetId: string, response: ServerResponse): void {
+  // Gone before it was answered: its going has already been announced, and would not be again.
+  if (!response.socket || response.socket.destroyed) return;
+  one.claimed.add(targetId);
+  response.on('close', () => {
+    one.claimed.delete(targetId);
+    void closeUnclaimed(one, targetId);
+  });
+  // A caller whose machine vanished sends nothing at all, and only a probe finds that out.
+  response.socket?.setKeepAlive(true, 30_000);
+  response.writeHead(200, { 'content-type': 'application/json' });
+  response.flushHeaders();
+}
+
+async function closeUnclaimed(one: Running, targetId: string): Promise<void> {
+  for (const page of one.context.pages()) {
+    if (page === one.home || (await nameOf(one, page)) !== targetId) continue;
+    await page.close().catch(() => undefined);
+    info('browser host: closed the page of a caller that went away', { left: one.context.pages().length });
+    return;
+  }
 }
 
 async function stop(profileDir: string): Promise<boolean> {
@@ -292,6 +351,19 @@ const server = createServer((request: IncomingMessage, response: ServerResponse)
           warn('browser host: could not start a browser', { profileDir, why });
           answer(500, { error: why });
         }
+      },
+      () => answer(400, { error: 'bad input' }),
+    );
+    return;
+  }
+
+  if (url.pathname === '/claim') {
+    void collect(request).then(
+      (body) => {
+        const one = running.get(String(body['profileDir'] ?? ''));
+        const targetId = String(body['targetId'] ?? '');
+        if (!one || !targetId) return answer(404, { error: 'no such page here' });
+        claim(one, targetId, response);
       },
       () => answer(400, { error: 'bad input' }),
     );

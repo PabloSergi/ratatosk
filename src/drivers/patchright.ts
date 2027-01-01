@@ -1,7 +1,9 @@
 import { lookup } from 'node:dns/promises';
 import { rm } from 'node:fs/promises';
+import { request } from 'node:http';
 import { join } from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Page } from 'patchright';
+import { withDeadline } from '../deadline.js';
 import type { PageDriver } from '../driver.js';
 import { warn } from '../log.js';
 
@@ -224,10 +226,12 @@ async function connectThrough(host: string, profileDir: string, proxyUrl?: strin
   if (!browser || !context) return undefined;
 
   const page = await context.newPage();
+  const release = await claim(host, profileDir, context, page);
   return {
     page: new PatchrightPage(page),
     close: async () => {
       await page.close().catch(() => undefined);
+      release();
       await browser.close().catch(() => undefined); // disconnects; the browser is not ours to end
     },
     live: () => liveControl(context, page),
@@ -244,6 +248,64 @@ async function connectThrough(host: string, profileDir: string, proxyUrl?: strin
     },
     userAgent: async () => page.evaluate(() => navigator.userAgent),
   };
+}
+
+/** The browser's own name for a page — the one thing both ends of the wire call it by. */
+export async function targetIdOf(context: BrowserContext, page: Page): Promise<string> {
+  const cdp = await context.newCDPSession(page);
+  try {
+    const { targetInfo } = await cdp.send('Target.getTargetInfo');
+    return targetInfo.targetId;
+  } finally {
+    await cdp.detach().catch(() => undefined);
+  }
+}
+
+const CLAIM_WITHIN_MS = 5_000;
+
+/**
+ * Tell the browser host that this page is being driven, for as long as it is.
+ *
+ * The claim is a request left open: the host keeps the page while the connection stands and closes it
+ * when the connection drops. So a process that dies without a word — a deploy, a kill — gives its
+ * page up by dying, which no goodbye message could manage.
+ *
+ * Not fetch, which ends a response that has been silent for five minutes. And never a reason to fail:
+ * a host from before claims existed answers 404, and the run goes on as it used to.
+ */
+async function claim(host: string, profileDir: string, context: BrowserContext, page: Page): Promise<() => void> {
+  try {
+    return await withDeadline('claiming a page', CLAIM_WITHIN_MS, async (signal) => {
+      const targetId = await targetIdOf(context, page);
+      signal.throwIfAborted(); // too late: nobody is left to let go of a claim made now
+      return new Promise<() => void>((resolve, reject) => {
+        const asked = request(
+          new URL('/claim', host),
+          { method: 'POST', agent: false, headers: { 'content-type': 'application/json' } },
+          (answer) => {
+            answer.on('error', () => undefined);
+            answer.resume();
+            if (answer.statusCode !== 200) {
+              reject(new Error(`the host answered ${answer.statusCode}`));
+              return;
+            }
+            // Held for the page's sake, not the process's: it must not keep a finished command alive.
+            answer.socket.unref();
+            resolve(() => asked.destroy());
+          },
+        );
+        asked.on('error', reject);
+        signal.addEventListener('abort', () => asked.destroy(), { once: true });
+        asked.end(JSON.stringify({ profileDir, targetId }));
+      });
+    });
+  } catch (error) {
+    warn('the browser host did not take the claim on a page; it may close it as abandoned', {
+      profileDir,
+      why: (error as Error).message.split('\n')[0],
+    });
+    return () => undefined;
+  }
 }
 
 class PatchrightPage implements PageDriver {

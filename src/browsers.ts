@@ -1,3 +1,4 @@
+import { withDeadline } from './deadline.js';
 import type { BrowserSession } from './drivers/patchright.js';
 
 /**
@@ -16,7 +17,11 @@ export interface PoolOptions {
   max: number;
   open: (profileDir: string, key: string) => Promise<BrowserSession>;
   profileDir: (key: string) => string;
+  /** How long a kept page has to answer before it counts as gone. */
+  answerWithinMs?: number;
 }
+
+const ANSWER_WITHIN_MS = 5_000;
 
 interface Slot {
   session?: BrowserSession;
@@ -25,8 +30,17 @@ interface Slot {
   busy: number;
 }
 
-async function alive(session: BrowserSession): Promise<boolean> {
-  return session.page.currentUrl().then(
+/**
+ * Whether the page is still there — asked of the page, not of the handle to it.
+ *
+ * The address will not do: it is remembered on this side, and a closed page gives it as readily as a
+ * live one. That made this check say yes to everything, and since a run that cannot open its page
+ * reports it rather than throwing, one page closed from outside left a hand failing every run until
+ * the worker restarted. So something is evaluated in the page: a closed one refuses at once, and one
+ * that is wedged runs out of time.
+ */
+async function alive(session: BrowserSession, withinMs: number): Promise<boolean> {
+  return withDeadline('the page', withinMs, () => session.page.evaluate('() => 1')).then(
     () => true,
     () => false,
   );
@@ -79,10 +93,12 @@ export class BrowserPool {
       // far side — leaves a handle that answers everything with "target closed", and the first run to
       // pick it up fails for a reason that has nothing to do with the site it was pointed at. Asking
       // it one cheap question first is the difference between a lost run and a slower one.
-      if (slot.session && !(await alive(slot.session))) {
+      const withinMs = this.options.answerWithinMs ?? ANSWER_WITHIN_MS;
+      if (slot.session && !(await alive(slot.session, withinMs))) {
         const dead = slot.session;
         slot.session = undefined;
-        await dead.close().catch(() => undefined);
+        // Against the same clock: a page too stuck to answer may be too stuck to close.
+        await withDeadline('closing a dead page', withinMs, () => dead.close()).catch(() => undefined);
       }
       if (!slot.session) {
         await this.evictIfNeeded();
